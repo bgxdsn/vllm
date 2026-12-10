@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -62,6 +63,8 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.jitserve import GMaxConfig, JITServeSchedulerAdapter
+from vllm.v1.core.sched.jitserve.vllm_bridge import reorder_waiting_by_gmax
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -443,6 +446,23 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+
+        # JITServe-V1: optional SLO-aware reordering of the WAITING queue.
+        self.jitserve = None
+        if os.environ.get("JITSERVE_ENABLED", "0") == "1":
+            self.jitserve = JITServeSchedulerAdapter(
+                GMaxConfig(
+                    enabled=True,
+                    batch_size=self.max_num_running_reqs,
+                    cutoff=float(os.environ.get("JITSERVE_CUTOFF", "0.8")),
+                    use_candidate_filtering=os.environ.get(
+                        "JITSERVE_NO_FILTER", "0"
+                    ) != "1",
+                    use_sliding_window=os.environ.get(
+                        "JITSERVE_NO_WINDOW", "0"
+                    ) != "1",
+                )
+            )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -1073,6 +1093,13 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
+
+            # JITServe-V1: GMAX suggests an order for the next WAITING batch.
+            # Native allocation, token budget and preemption stay unchanged.
+            if self.jitserve is not None:
+                self.jitserve.reorder_stats = reorder_waiting_by_gmax(
+                    self, self.jitserve, scheduled_timestamp
+                )
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()

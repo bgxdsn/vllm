@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import json
 import os
 import queue
 import signal
@@ -1330,6 +1331,22 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        # JITServe-V1: attach SLO metadata sent through OpenAI vllm_xargs.
+        # Clients send: {"vllm_xargs": {"jitserve_slo": "<json string>"}}.
+        # deadline_slack is converted here to a monotonic deadline so
+        # it is comparable with the scheduler's time.monotonic() clock.
+        if params is not None and params.extra_args:
+            slo_json = params.extra_args.get("jitserve_slo")
+            if isinstance(slo_json, str):
+                try:
+                    slo = json.loads(slo_json)
+                    if isinstance(slo, dict):
+                        slack = slo.pop("deadline_slack", None)
+                        if slack is not None:
+                            slo["deadline"] = time.monotonic() + float(slack)
+                        req.jitserve_slo = slo
+                except (TypeError, ValueError):
+                    pass
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
