@@ -1342,7 +1342,15 @@ class EngineCore:
                     slo = json.loads(slo_json)
                     if isinstance(slo, dict):
                         slack = slo.pop("deadline_slack", None)
-                        if slack is not None:
+                        deadline_wall = slo.pop("deadline_wall", None)
+                        if deadline_wall is not None:
+                            # Convert the client's wall-clock absolute deadline
+                            # into the scheduler's monotonic clock.
+                            slo["deadline"] = time.monotonic() + (
+                                float(deadline_wall) - time.time()
+                            )
+                        elif slack is not None:
+                            # Legacy: slack measured from server receipt.
                             slo["deadline"] = time.monotonic() + float(slack)
                         req.jitserve_slo = slo
                 except (TypeError, ValueError):
